@@ -1,0 +1,46 @@
+name: CI/CD
+on:
+  push: {branches: [main]}
+  pull_request:
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -q
+      - name: SAST
+        run: bandit -r app -f txt -o bandit-report.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: sast-report, path: bandit-report.txt}
+      - run: docker build -t reservation-api:local .
+      - uses: helm/kind-action@v1
+        with: {cluster_name: ci}
+      - name: Deploy to kind
+        run: |
+          kind load docker-image reservation-api:local --name ci
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/reservation-api --timeout=120s
+          kubectl port-forward service/reservation-api 8000:8000 &
+          sleep 5
+          curl --fail http://localhost:8000/health
+      - name: DAST
+        uses: zaproxy/action-api-scan@v0.9.0
+        with:
+          target: http://localhost:8000/openapi.json
+          format: openapi
+          fail_action: false
+          allow_issue_writing: false
+          artifact_name: dast-report
+      - name: Publish image
+        if: github.ref == 'refs/heads/main'
+        env:
+          USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login -u "$USER" --password-stdin
+          docker tag reservation-api:local "$USER/reservation-api:latest"
+          docker push "$USER/reservation-api:latest"
